@@ -241,6 +241,14 @@ fn parse_on_off(s: &str) -> std::result::Result<bool, String> {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    env_logger::Builder::from_env(
+        env_logger::Env::new()
+            .filter("PTZOPTICS_LOG")
+            .write_style("PTZOPTICS_LOG_STYLE"),
+    )
+    .filter_level(log::LevelFilter::Error)
+    .init();
+
     let cli = Cli::parse();
 
     if let Err(e) = run(&cli) {

@@ -1,3 +1,4 @@
+use log::{debug, info, trace, warn};
 use reqwest::blocking::Client;
 use std::time::Duration;
 
@@ -253,9 +254,13 @@ impl PtzCamera {
             .build()?;
 
         let scheme = if use_https { "https" } else { "http" };
+        let base_url = format!("{scheme}://{host}");
+        info!(
+            "camera client created: {base_url} (user={username}, accept_invalid_certs={accept_invalid_certs})"
+        );
         Ok(Self {
             client,
-            base_url: format!("{scheme}://{host}"),
+            base_url,
             username: username.to_string(),
             password: password.to_string(),
         })
@@ -268,50 +273,63 @@ impl PtzCamera {
     /// Send an authenticated GET request, returning the raw response.
     fn send(&self, path: &str) -> Result<reqwest::blocking::Response, Error> {
         let url = format!("{}{}", self.base_url, path);
+        debug!("GET {url}");
 
         let initial = self.client.get(&url).send()?;
+        debug!("initial response: {}", initial.status());
 
         if initial.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Self::check_status(initial);
         }
 
         // 401 — perform digest auth handshake
+        debug!("received 401, performing digest auth handshake");
         let www_auth = initial
             .headers()
             .get("www-authenticate")
             .ok_or(Error::MissingAuthChallenge)?
             .to_str()?
             .to_string();
+        trace!("WWW-Authenticate: {www_auth}");
         drop(initial);
 
         let context = digest_auth::AuthContext::new(&self.username, &self.password, path);
         let mut prompt = digest_auth::parse(&www_auth)?;
         let answer = prompt.respond(&context)?;
+        trace!("Authorization: {}", answer.to_header_string());
 
         let resp = self
             .client
             .get(&url)
             .header("Authorization", answer.to_header_string())
             .send()?;
+        debug!("authenticated response: {}", resp.status());
 
         Self::check_status(resp)
     }
 
-    fn check_status(resp: reqwest::blocking::Response) -> Result<reqwest::blocking::Response, Error> {
+    fn check_status(
+        resp: reqwest::blocking::Response,
+    ) -> Result<reqwest::blocking::Response, Error> {
         if resp.status().is_client_error() || resp.status().is_server_error() {
             let status = resp.status().as_u16();
             let body = resp.text().unwrap_or_default();
+            warn!("camera returned HTTP {status}: {body}");
             return Err(Error::Camera { status, body });
         }
         Ok(resp)
     }
 
     fn send_text(&self, path: &str) -> Result<String, Error> {
-        Ok(self.send(path)?.text()?)
+        let body = self.send(path)?.text()?;
+        trace!("response body: {body}");
+        Ok(body)
     }
 
     fn send_bytes(&self, path: &str) -> Result<Vec<u8>, Error> {
-        Ok(self.send(path)?.bytes()?.to_vec())
+        let bytes = self.send(path)?.bytes()?.to_vec();
+        debug!("received {} bytes", bytes.len());
+        Ok(bytes)
     }
 
     // -----------------------------------------------------------------------
@@ -320,9 +338,18 @@ impl PtzCamera {
 
     /// Move the camera in the given direction.
     /// `pan_speed`: 1–24, `tilt_speed`: 1–20.
-    pub fn pan_tilt(&self, direction: Direction, pan_speed: u8, tilt_speed: u8) -> Result<String, Error> {
-        let ps = pan_speed.clamp(1, 24);
-        let ts = tilt_speed.clamp(1, 20);
+    pub fn pan_tilt(
+        &self,
+        direction: Direction,
+        pan_speed: u8,
+        tilt_speed: u8,
+    ) -> Result<String, Error> {
+        let ps = clamp_warn("pan_speed", pan_speed, 1, 24);
+        let ts = clamp_warn("tilt_speed", tilt_speed, 1, 20);
+        debug!(
+            "pan_tilt: direction={:?} pan_speed={ps} tilt_speed={ts}",
+            direction
+        );
         self.send_text(&format!(
             "/cgi-bin/ptzctrl.cgi?ptzcmd&{}&{}&{}",
             direction.as_str(),
@@ -333,6 +360,7 @@ impl PtzCamera {
 
     /// Stop all pan/tilt movement.
     pub fn ptz_stop(&self) -> Result<String, Error> {
+        debug!("ptz_stop");
         self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&ptzstop")
     }
 
@@ -342,7 +370,8 @@ impl PtzCamera {
 
     /// Zoom in or out. `speed`: 1–7.
     pub fn zoom(&self, action: ZoomAction, speed: u8) -> Result<String, Error> {
-        let s = speed.clamp(1, 7);
+        let s = clamp_warn("zoom_speed", speed, 1, 7);
+        debug!("zoom: action={:?} speed={s}", action);
         self.send_text(&format!(
             "/cgi-bin/ptzctrl.cgi?ptzcmd&{}&{}",
             action.as_str(),
@@ -352,14 +381,19 @@ impl PtzCamera {
 
     /// Stop zooming.
     pub fn zoom_stop(&self) -> Result<String, Error> {
+        debug!("zoom_stop");
         self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&zoomstop")
     }
 
     /// Move directly to a zoom position.
     /// `speed`: 0–7, `position`: 0x0000 (wide) – 0x4000 (tele).
     pub fn zoom_to(&self, speed: u8, position: u16) -> Result<String, Error> {
-        let s = speed.clamp(0, 7);
+        let s = clamp_warn("zoom_speed", speed, 0, 7);
         let p = position.min(0x4000);
+        if p != position {
+            warn!("zoom_position clamped: {position} -> {p}");
+        }
+        debug!("zoom_to: speed={s} position=0x{p:04X}");
         self.send_text(&format!(
             "/cgi-bin/ptzctrl.cgi?ptzcmd&zoomto&{}&{:04X}",
             s, p,
@@ -372,7 +406,8 @@ impl PtzCamera {
 
     /// Focus in or out. `speed`: 1–7.
     pub fn focus(&self, action: FocusAction, speed: u8) -> Result<String, Error> {
-        let s = speed.clamp(1, 7);
+        let s = clamp_warn("focus_speed", speed, 1, 7);
+        debug!("focus: action={:?} speed={s}", action);
         self.send_text(&format!(
             "/cgi-bin/ptzctrl.cgi?ptzcmd&{}&{}",
             action.as_str(),
@@ -382,12 +417,14 @@ impl PtzCamera {
 
     /// Stop focusing.
     pub fn focus_stop(&self) -> Result<String, Error> {
+        debug!("focus_stop");
         self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&focusstop")
     }
 
     /// Lock or unlock the focus.
     pub fn focus_lock(&self, lock: bool) -> Result<String, Error> {
         let action = if lock { "lock" } else { "unlock" };
+        debug!("focus_lock: {action}");
         self.send_text(&format!("/cgi-bin/param.cgi?ptzcmd&{action}_mfocus"))
     }
 
@@ -397,11 +434,13 @@ impl PtzCamera {
 
     /// Move camera to the HOME position.
     pub fn home(&self) -> Result<String, Error> {
+        debug!("home");
         self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&home")
     }
 
     /// Perform a pan/tilt mechanical reset.
     pub fn pt_reset(&self) -> Result<String, Error> {
+        debug!("pt_reset");
         self.send_text("/cgi-bin/param.cgi?pan_tiltdrive_reset")
     }
 
@@ -412,18 +451,14 @@ impl PtzCamera {
     /// Save the current position as a preset.
     /// Valid numbers: 0–89, 100–254.
     pub fn preset_set(&self, number: u16) -> Result<String, Error> {
-        self.send_text(&format!(
-            "/cgi-bin/ptzctrl.cgi?ptzcmd&posset&{}",
-            number,
-        ))
+        debug!("preset_set: {number}");
+        self.send_text(&format!("/cgi-bin/ptzctrl.cgi?ptzcmd&posset&{}", number,))
     }
 
     /// Recall (go to) a saved preset.
     pub fn preset_call(&self, number: u16) -> Result<String, Error> {
-        self.send_text(&format!(
-            "/cgi-bin/ptzctrl.cgi?ptzcmd&poscall&{}",
-            number,
-        ))
+        debug!("preset_call: {number}");
+        self.send_text(&format!("/cgi-bin/ptzctrl.cgi?ptzcmd&poscall&{}", number,))
     }
 
     // -----------------------------------------------------------------------
@@ -443,8 +478,12 @@ impl PtzCamera {
         pan: i16,
         tilt: i16,
     ) -> Result<String, Error> {
-        let ps = pan_speed.clamp(1, 24);
-        let ts = tilt_speed.clamp(1, 20);
+        let ps = clamp_warn("pan_speed", pan_speed, 1, 24);
+        let ts = clamp_warn("tilt_speed", tilt_speed, 1, 20);
+        debug!(
+            "goto_position: mode={:?} pan_speed={ps} tilt_speed={ts} pan={pan} tilt={tilt}",
+            mode
+        );
         self.send_text(&format!(
             "/cgi-bin/ptzctrl.cgi?ptzcmd&{}&{}&{}&{:04X}&{:04X}",
             mode.as_str(),
@@ -463,6 +502,10 @@ impl PtzCamera {
     /// `level`: 0–14.
     pub fn set_image(&self, setting: ImageSetting, level: u8) -> Result<String, Error> {
         let l = level.min(14);
+        if l != level {
+            warn!("image level clamped: {level} -> {l}");
+        }
+        debug!("set_image: setting={:?} level={l}", setting);
         self.send_text(&format!(
             "/cgi-bin/param.cgi?post_image_value&{}&{}",
             setting.as_str(),
@@ -472,6 +515,7 @@ impl PtzCamera {
 
     /// Enable or disable flip / mirror.
     pub fn set_orientation(&self, mode: Orientation, enabled: bool) -> Result<String, Error> {
+        debug!("set_orientation: mode={:?} enabled={enabled}", mode);
         let v = u8::from(enabled);
         self.send_text(&format!(
             "/cgi-bin/param.cgi?post_image_value&{}&{}",
@@ -482,11 +526,13 @@ impl PtzCamera {
 
     /// Reset all image settings to factory defaults.
     pub fn reset_image_defaults(&self) -> Result<String, Error> {
+        debug!("reset_image_defaults");
         self.send_text("/cgi-bin/param.cgi?get_image_default_conf")
     }
 
     /// Set the exposure mode.
     pub fn set_exposure(&self, mode: ExposureMode) -> Result<String, Error> {
+        debug!("set_exposure: mode={:?}", mode);
         self.send_text(&format!(
             "/cgi-bin/param.cgi?post_image_value&aemode&{}",
             mode.as_str(),
@@ -495,6 +541,7 @@ impl PtzCamera {
 
     /// Set the white balance mode.
     pub fn set_white_balance(&self, mode: WhiteBalanceMode) -> Result<String, Error> {
+        debug!("set_white_balance: mode={:?}", mode);
         self.send_text(&format!(
             "/cgi-bin/param.cgi?post_image_value&wbmode&{}",
             mode.as_str(),
@@ -507,11 +554,13 @@ impl PtzCamera {
 
     /// Take a JPEG snapshot and return the raw image bytes.
     pub fn snapshot(&self) -> Result<Vec<u8>, Error> {
+        debug!("snapshot");
         self.send_bytes("/snapshot.jpg")
     }
 
     /// Change the JPEG snapshot resolution.
     pub fn set_snapshot_resolution(&self, resolution: SnapshotResolution) -> Result<String, Error> {
+        debug!("set_snapshot_resolution: {:?}", resolution);
         self.send_text(&format!(
             "/cgi-bin/snapshot.cgi?post_snapshot_conf&resolution={}",
             resolution.as_str(),
@@ -524,6 +573,7 @@ impl PtzCamera {
 
     /// Perform an OSD action (open/close menu, navigate, confirm, back).
     pub fn osd(&self, action: OsdAction) -> Result<String, Error> {
+        debug!("osd: action={:?}", action);
         match action {
             OsdAction::Open => self.send_text("/cgi-bin/param.cgi?navigate_mode&OSD"),
             OsdAction::Close => self.send_text("/cgi-bin/param.cgi?navigate_mode&PTZ"),
@@ -548,6 +598,7 @@ impl PtzCamera {
 
     /// Query camera information.
     pub fn info(&self, query: InfoQuery) -> Result<String, Error> {
+        debug!("info: query={:?}", query);
         match query {
             InfoQuery::Video => self.send_text("/cgi-bin/param.cgi?get_media_video"),
             InfoQuery::Audio => self.send_text("/cgi-bin/param.cgi?get_media_audio"),
@@ -556,4 +607,12 @@ impl PtzCamera {
             InfoQuery::Serial => self.send_text("/cgi-bin/param.cgi?get_serial_number"),
         }
     }
+}
+
+fn clamp_warn(name: &str, value: u8, min: u8, max: u8) -> u8 {
+    let clamped = value.clamp(min, max);
+    if clamped != value {
+        warn!("{name} clamped: {value} -> {clamped} (valid range {min}..={max})");
+    }
+    clamped
 }
