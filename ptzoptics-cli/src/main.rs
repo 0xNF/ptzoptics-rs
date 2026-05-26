@@ -391,7 +391,6 @@ fn interactive_loop(
     loop {
         if !event::poll(IDLE_TIMEOUT).context("failed to poll terminal events")? {
             // No key arrived — stop anything that was active.
-            let was_active = moving || zooming;
             if moving {
                 cam.ptz_stop().context("stop failed")?;
                 moving = false;
@@ -400,10 +399,8 @@ fn interactive_loop(
                 cam.zoom_stop().context("zoom stop failed")?;
                 zooming = false;
             }
-            if was_active {
-                pos.refresh(cam, visca_port);
-                print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
-            }
+            pos.refresh(cam, visca_port);
+            print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             continue;
         }
 
@@ -446,6 +443,8 @@ fn interactive_loop(
                 cam.pan_tilt(*dir, pan_speed, tilt_speed)
                     .context("move failed")?;
                 moving = true;
+                pos.refresh(cam, visca_port);
+                print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             }
             Action::PanSpeedUp => {
                 pan_speed = (pan_speed + 1).min(24);
@@ -466,6 +465,8 @@ fn interactive_loop(
             Action::Zoom(z) => {
                 cam.zoom(*z, zoom_speed).context("zoom failed")?;
                 zooming = true;
+                pos.refresh(cam, visca_port);
+                print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             }
         }
     }
