@@ -165,6 +165,9 @@ enum Commands {
         /// What to query
         query: InfoQuery,
     },
+
+    /// Probe the camera for position-query endpoints
+    Probe,
 }
 
 // -- Zoom sub-commands ------------------------------------------------------
@@ -686,6 +689,52 @@ fn run(cli: &Cli) -> Result<()> {
         Commands::Info { query } => {
             let resp = cam.info(*query).context("info query failed")?;
             println!("{resp}");
+        }
+
+        // -- Probe ----------------------------------------------------------
+        Commands::Probe => {
+            let endpoints = [
+                // ptzctrl.cgi variants (this CGI responded before, just wrong command)
+                "/cgi-bin/ptzctrl.cgi?ptzcmd&getptpos",
+                "/cgi-bin/ptzctrl.cgi?ptzcmd&getzoompos",
+                "/cgi-bin/ptzctrl.cgi?ptzcmd&getpos",
+                "/cgi-bin/ptzctrl.cgi?ptzcmd&getptzinfo",
+                "/cgi-bin/ptzctrl.cgi?ptzcmd&query",
+                "/cgi-bin/ptzctrl.cgi?ptzcmd&pos",
+                "/cgi-bin/ptzctrl.cgi?ptzcmd&info",
+                "/cgi-bin/ptzctrl.cgi?ptzcmd&status",
+                // param.cgi ptz-specific variants
+                "/cgi-bin/param.cgi?get_pos",
+                "/cgi-bin/param.cgi?get_ptz",
+                "/cgi-bin/param.cgi?get_ptz_info",
+                "/cgi-bin/param.cgi?get_ptz_conf",
+                "/cgi-bin/param.cgi?get_ptz_status",
+                "/cgi-bin/param.cgi?get_pantilt_conf",
+                "/cgi-bin/param.cgi?get_zoom_conf",
+                // other CGI scripts
+                "/cgi-bin/ptz.cgi?action=getStatus",
+                "/cgi-bin/ptz.cgi?action=getPosition",
+                "/cgi-bin/ptzinfo.cgi",
+                "/cgi-bin/status.cgi",
+                "/ptz/position",
+                "/api/PTZCtrl/channels/1/status",
+            ];
+            for ep in &endpoints {
+                match cam.get(ep) {
+                    Ok(body) => {
+                        let body = body.trim();
+                        if body.is_empty() {
+                            println!("[OK empty]  {ep}");
+                        } else {
+                            let oneline = body.replace('\n', " | ");
+                            println!("[OK]        {ep}\n            {oneline}");
+                        }
+                    }
+                    Err(e) => {
+                        println!("[ERR]       {ep}  ({e})");
+                    }
+                }
+            }
         }
     }
 

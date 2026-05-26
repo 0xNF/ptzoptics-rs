@@ -634,6 +634,16 @@ impl PtzCamera {
         debug!("get_zoom_position");
         self.send_text("/cgi-bin/param.cgi?get_zoom_position")
     }
+
+    // -----------------------------------------------------------------------
+    // Raw HTTP (for endpoint discovery)
+    // -----------------------------------------------------------------------
+
+    /// Send an authenticated GET to an arbitrary path and return the response
+    /// body as a string.  Useful for probing undocumented endpoints.
+    pub fn get(&self, path: &str) -> Result<String, Error> {
+        self.send_text(path)
+    }
 }
 
 fn clamp_warn(name: &str, value: u8, min: u8, max: u8) -> u8 {
