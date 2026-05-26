@@ -1,0 +1,559 @@
+use reqwest::blocking::Client;
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+
+    #[error("server returned 401 without WWW-Authenticate header")]
+    MissingAuthChallenge,
+
+    #[error("digest authentication failed: {0}")]
+    DigestAuth(#[from] digest_auth::Error),
+
+    #[error("malformed response header: {0}")]
+    InvalidHeader(#[from] reqwest::header::ToStrError),
+
+    #[error("camera returned HTTP {status}: {body}")]
+    Camera { status: u16, body: String },
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+    LeftUp,
+    RightUp,
+    LeftDown,
+    RightDown,
+}
+
+impl Direction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::LeftUp => "leftup",
+            Self::RightUp => "rightup",
+            Self::LeftDown => "leftdown",
+            Self::RightDown => "rightdown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ZoomAction {
+    In,
+    Out,
+}
+
+impl ZoomAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "zoomin",
+            Self::Out => "zoomout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum FocusAction {
+    In,
+    Out,
+}
+
+impl FocusAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "focusin",
+            Self::Out => "focusout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PositionMode {
+    Abs,
+    Rel,
+}
+
+impl PositionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Abs => "abs",
+            Self::Rel => "rel",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ImageSetting {
+    Brightness,
+    Saturation,
+    Contrast,
+    Sharpness,
+    Hue,
+}
+
+impl ImageSetting {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Brightness => "bright",
+            Self::Saturation => "saturation",
+            Self::Contrast => "contrast",
+            Self::Sharpness => "sharpness",
+            Self::Hue => "hue",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Orientation {
+    Flip,
+    Mirror,
+}
+
+impl Orientation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Flip => "flip",
+            Self::Mirror => "mirror",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExposureMode {
+    Auto,
+    Manual,
+    Shutter,
+    Iris,
+    Bright,
+}
+
+impl ExposureMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Shutter => "shutter",
+            Self::Iris => "iris",
+            Self::Bright => "bright",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum WhiteBalanceMode {
+    Auto,
+    Indoor,
+    Outdoor,
+    OnePush,
+    Manual,
+    Var,
+    Trigger,
+}
+
+impl WhiteBalanceMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Indoor => "indoor",
+            Self::Outdoor => "outdoor",
+            Self::OnePush => "onepush",
+            Self::Manual => "manual",
+            Self::Var => "var",
+            Self::Trigger => "trigger",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SnapshotResolution {
+    #[value(name = "1080p")]
+    Full,
+    #[value(name = "600p")]
+    Medium,
+    #[value(name = "300p")]
+    Small,
+}
+
+impl SnapshotResolution {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "1920x1080",
+            Self::Medium => "960x600",
+            Self::Small => "480x300",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OsdAction {
+    Open,
+    Close,
+    Up,
+    Down,
+    Left,
+    Right,
+    Confirm,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum InfoQuery {
+    Device,
+    Network,
+    Video,
+    Audio,
+    Serial,
+}
+
+// ---------------------------------------------------------------------------
+// Camera client
+// ---------------------------------------------------------------------------
+
+pub struct PtzCamera {
+    client: Client,
+    base_url: String,
+    username: String,
+    password: String,
+}
+
+impl PtzCamera {
+    /// Create a new camera client using HTTPS and accepting invalid (self-signed) certs.
+    pub fn new(host: &str, username: &str, password: &str) -> Result<Self, Error> {
+        Self::with_options(host, username, password, true, true)
+    }
+
+    /// Create a camera client with explicit transport options.
+    pub fn with_options(
+        host: &str,
+        username: &str,
+        password: &str,
+        use_https: bool,
+        accept_invalid_certs: bool,
+    ) -> Result<Self, Error> {
+        let client = Client::builder()
+            .danger_accept_invalid_certs(accept_invalid_certs)
+            .timeout(Duration::from_secs(10))
+            .build()?;
+
+        let scheme = if use_https { "https" } else { "http" };
+        Ok(Self {
+            client,
+            base_url: format!("{scheme}://{host}"),
+            username: username.to_string(),
+            password: password.to_string(),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTP helpers (digest auth)
+    // -----------------------------------------------------------------------
+
+    /// Send an authenticated GET request, returning the raw response.
+    fn send(&self, path: &str) -> Result<reqwest::blocking::Response, Error> {
+        let url = format!("{}{}", self.base_url, path);
+
+        let initial = self.client.get(&url).send()?;
+
+        if initial.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Self::check_status(initial);
+        }
+
+        // 401 — perform digest auth handshake
+        let www_auth = initial
+            .headers()
+            .get("www-authenticate")
+            .ok_or(Error::MissingAuthChallenge)?
+            .to_str()?
+            .to_string();
+        drop(initial);
+
+        let context = digest_auth::AuthContext::new(&self.username, &self.password, path);
+        let mut prompt = digest_auth::parse(&www_auth)?;
+        let answer = prompt.respond(&context)?;
+
+        let resp = self
+            .client
+            .get(&url)
+            .header("Authorization", answer.to_header_string())
+            .send()?;
+
+        Self::check_status(resp)
+    }
+
+    fn check_status(resp: reqwest::blocking::Response) -> Result<reqwest::blocking::Response, Error> {
+        if resp.status().is_client_error() || resp.status().is_server_error() {
+            let status = resp.status().as_u16();
+            let body = resp.text().unwrap_or_default();
+            return Err(Error::Camera { status, body });
+        }
+        Ok(resp)
+    }
+
+    fn send_text(&self, path: &str) -> Result<String, Error> {
+        Ok(self.send(path)?.text()?)
+    }
+
+    fn send_bytes(&self, path: &str) -> Result<Vec<u8>, Error> {
+        Ok(self.send(path)?.bytes()?.to_vec())
+    }
+
+    // -----------------------------------------------------------------------
+    // Pan & Tilt
+    // -----------------------------------------------------------------------
+
+    /// Move the camera in the given direction.
+    /// `pan_speed`: 1–24, `tilt_speed`: 1–20.
+    pub fn pan_tilt(&self, direction: Direction, pan_speed: u8, tilt_speed: u8) -> Result<String, Error> {
+        let ps = pan_speed.clamp(1, 24);
+        let ts = tilt_speed.clamp(1, 20);
+        self.send_text(&format!(
+            "/cgi-bin/ptzctrl.cgi?ptzcmd&{}&{}&{}",
+            direction.as_str(),
+            ps,
+            ts,
+        ))
+    }
+
+    /// Stop all pan/tilt movement.
+    pub fn ptz_stop(&self) -> Result<String, Error> {
+        self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&ptzstop")
+    }
+
+    // -----------------------------------------------------------------------
+    // Zoom
+    // -----------------------------------------------------------------------
+
+    /// Zoom in or out. `speed`: 1–7.
+    pub fn zoom(&self, action: ZoomAction, speed: u8) -> Result<String, Error> {
+        let s = speed.clamp(1, 7);
+        self.send_text(&format!(
+            "/cgi-bin/ptzctrl.cgi?ptzcmd&{}&{}",
+            action.as_str(),
+            s,
+        ))
+    }
+
+    /// Stop zooming.
+    pub fn zoom_stop(&self) -> Result<String, Error> {
+        self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&zoomstop")
+    }
+
+    /// Move directly to a zoom position.
+    /// `speed`: 0–7, `position`: 0x0000 (wide) – 0x4000 (tele).
+    pub fn zoom_to(&self, speed: u8, position: u16) -> Result<String, Error> {
+        let s = speed.clamp(0, 7);
+        let p = position.min(0x4000);
+        self.send_text(&format!(
+            "/cgi-bin/ptzctrl.cgi?ptzcmd&zoomto&{}&{:04X}",
+            s, p,
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Focus
+    // -----------------------------------------------------------------------
+
+    /// Focus in or out. `speed`: 1–7.
+    pub fn focus(&self, action: FocusAction, speed: u8) -> Result<String, Error> {
+        let s = speed.clamp(1, 7);
+        self.send_text(&format!(
+            "/cgi-bin/ptzctrl.cgi?ptzcmd&{}&{}",
+            action.as_str(),
+            s,
+        ))
+    }
+
+    /// Stop focusing.
+    pub fn focus_stop(&self) -> Result<String, Error> {
+        self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&focusstop")
+    }
+
+    /// Lock or unlock the focus.
+    pub fn focus_lock(&self, lock: bool) -> Result<String, Error> {
+        let action = if lock { "lock" } else { "unlock" };
+        self.send_text(&format!("/cgi-bin/param.cgi?ptzcmd&{action}_mfocus"))
+    }
+
+    // -----------------------------------------------------------------------
+    // Home & Reset
+    // -----------------------------------------------------------------------
+
+    /// Move camera to the HOME position.
+    pub fn home(&self) -> Result<String, Error> {
+        self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&home")
+    }
+
+    /// Perform a pan/tilt mechanical reset.
+    pub fn pt_reset(&self) -> Result<String, Error> {
+        self.send_text("/cgi-bin/param.cgi?pan_tiltdrive_reset")
+    }
+
+    // -----------------------------------------------------------------------
+    // Presets
+    // -----------------------------------------------------------------------
+
+    /// Save the current position as a preset.
+    /// Valid numbers: 0–89, 100–254.
+    pub fn preset_set(&self, number: u16) -> Result<String, Error> {
+        self.send_text(&format!(
+            "/cgi-bin/ptzctrl.cgi?ptzcmd&posset&{}",
+            number,
+        ))
+    }
+
+    /// Recall (go to) a saved preset.
+    pub fn preset_call(&self, number: u16) -> Result<String, Error> {
+        self.send_text(&format!(
+            "/cgi-bin/ptzctrl.cgi?ptzcmd&poscall&{}",
+            number,
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Direct position recall
+    // -----------------------------------------------------------------------
+
+    /// Move to an absolute or relative pan/tilt position.
+    ///
+    /// Positions are signed 16-bit values encoded as 4-digit hex:
+    /// - Pan:  positive = right (max 0x0990), negative = left (min -0x0990)
+    /// - Tilt: positive = up (max 0x0510), negative = down (min -0x01AF)
+    pub fn goto_position(
+        &self,
+        mode: PositionMode,
+        pan_speed: u8,
+        tilt_speed: u8,
+        pan: i16,
+        tilt: i16,
+    ) -> Result<String, Error> {
+        let ps = pan_speed.clamp(1, 24);
+        let ts = tilt_speed.clamp(1, 20);
+        self.send_text(&format!(
+            "/cgi-bin/ptzctrl.cgi?ptzcmd&{}&{}&{}&{:04X}&{:04X}",
+            mode.as_str(),
+            ps,
+            ts,
+            pan as u16,
+            tilt as u16,
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Image settings
+    // -----------------------------------------------------------------------
+
+    /// Adjust an image setting (brightness, saturation, contrast, sharpness, hue).
+    /// `level`: 0–14.
+    pub fn set_image(&self, setting: ImageSetting, level: u8) -> Result<String, Error> {
+        let l = level.min(14);
+        self.send_text(&format!(
+            "/cgi-bin/param.cgi?post_image_value&{}&{}",
+            setting.as_str(),
+            l,
+        ))
+    }
+
+    /// Enable or disable flip / mirror.
+    pub fn set_orientation(&self, mode: Orientation, enabled: bool) -> Result<String, Error> {
+        let v = u8::from(enabled);
+        self.send_text(&format!(
+            "/cgi-bin/param.cgi?post_image_value&{}&{}",
+            mode.as_str(),
+            v,
+        ))
+    }
+
+    /// Reset all image settings to factory defaults.
+    pub fn reset_image_defaults(&self) -> Result<String, Error> {
+        self.send_text("/cgi-bin/param.cgi?get_image_default_conf")
+    }
+
+    /// Set the exposure mode.
+    pub fn set_exposure(&self, mode: ExposureMode) -> Result<String, Error> {
+        self.send_text(&format!(
+            "/cgi-bin/param.cgi?post_image_value&aemode&{}",
+            mode.as_str(),
+        ))
+    }
+
+    /// Set the white balance mode.
+    pub fn set_white_balance(&self, mode: WhiteBalanceMode) -> Result<String, Error> {
+        self.send_text(&format!(
+            "/cgi-bin/param.cgi?post_image_value&wbmode&{}",
+            mode.as_str(),
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Snapshots
+    // -----------------------------------------------------------------------
+
+    /// Take a JPEG snapshot and return the raw image bytes.
+    pub fn snapshot(&self) -> Result<Vec<u8>, Error> {
+        self.send_bytes("/snapshot.jpg")
+    }
+
+    /// Change the JPEG snapshot resolution.
+    pub fn set_snapshot_resolution(&self, resolution: SnapshotResolution) -> Result<String, Error> {
+        self.send_text(&format!(
+            "/cgi-bin/snapshot.cgi?post_snapshot_conf&resolution={}",
+            resolution.as_str(),
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // OSD navigation
+    // -----------------------------------------------------------------------
+
+    /// Perform an OSD action (open/close menu, navigate, confirm, back).
+    pub fn osd(&self, action: OsdAction) -> Result<String, Error> {
+        match action {
+            OsdAction::Open => self.send_text("/cgi-bin/param.cgi?navigate_mode&OSD"),
+            OsdAction::Close => self.send_text("/cgi-bin/param.cgi?navigate_mode&PTZ"),
+            OsdAction::Confirm => self.send_text("/cgi-bin/param.cgi?navigate_mode&CONFIRM"),
+            OsdAction::Back => self.send_text("/cgi-bin/param.cgi?navigate_mode&OSD_BACK"),
+            OsdAction::Up | OsdAction::Down | OsdAction::Left | OsdAction::Right => {
+                let dir = match action {
+                    OsdAction::Up => "up",
+                    OsdAction::Down => "down",
+                    OsdAction::Left => "left",
+                    OsdAction::Right => "right",
+                    _ => unreachable!(),
+                };
+                self.send_text(&format!("/cgi-bin/ptzctrl.cgi?ptzcmd&{dir}"))
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Inquiries
+    // -----------------------------------------------------------------------
+
+    /// Query camera information.
+    pub fn info(&self, query: InfoQuery) -> Result<String, Error> {
+        match query {
+            InfoQuery::Video => self.send_text("/cgi-bin/param.cgi?get_media_video"),
+            InfoQuery::Audio => self.send_text("/cgi-bin/param.cgi?get_media_audio"),
+            InfoQuery::Network => self.send_text("/cgi-bin/param.cgi?get_network_conf"),
+            InfoQuery::Device => self.send_text("/cgi-bin/param.cgi?get_device_conf"),
+            InfoQuery::Serial => self.send_text("/cgi-bin/param.cgi?get_serial_number"),
+        }
+    }
+}
