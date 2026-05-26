@@ -69,6 +69,10 @@ enum Commands {
         /// Tilt speed (1-20)
         #[arg(long, default_value_t = 10)]
         tilt_speed: u8,
+
+        /// Zoom speed (1-7)
+        #[arg(long, default_value_t = 4)]
+        zoom_speed: u8,
     },
 
     /// Stop all pan/tilt movement
@@ -255,6 +259,11 @@ enum ImageCmd {
 #[derive(Debug, Clone, Copy)]
 enum Action {
     Move(Direction),
+    Zoom(ZoomAction),
+    PanSpeedUp,
+    PanSpeedDown,
+    ZoomSpeedUp,
+    ZoomSpeedDown,
     Quit,
 }
 
@@ -264,19 +273,25 @@ fn default_keymap() -> HashMap<KeyCode, Action> {
         (KeyCode::Down, Action::Move(Direction::Down)),
         (KeyCode::Left, Action::Move(Direction::Left)),
         (KeyCode::Right, Action::Move(Direction::Right)),
-        (KeyCode::Char('q'), Action::Quit),
+        (KeyCode::Char('+'), Action::Zoom(ZoomAction::In)),
+        (KeyCode::Char('='), Action::Zoom(ZoomAction::In)),
+        (KeyCode::Char('-'), Action::Zoom(ZoomAction::Out)),
+        (KeyCode::Char('e'), Action::PanSpeedUp),
+        (KeyCode::Char('q'), Action::PanSpeedDown),
+        (KeyCode::Char('r'), Action::ZoomSpeedUp),
+        (KeyCode::Char('w'), Action::ZoomSpeedDown),
         (KeyCode::Esc, Action::Quit),
     ])
 }
 
-fn run_interactive(cam: &PtzCamera, pan_speed: u8, tilt_speed: u8) -> Result<()> {
+fn run_interactive(cam: &PtzCamera, pan_speed: u8, tilt_speed: u8, zoom_speed: u8) -> Result<()> {
     let keymap = default_keymap();
 
     // Suppress logging — raw mode mangles newlines in log output.
     log::set_max_level(log::LevelFilter::Off);
 
     terminal::enable_raw_mode().context("failed to enable raw mode")?;
-    let result = interactive_loop(cam, &keymap, pan_speed, tilt_speed);
+    let result = interactive_loop(cam, &keymap, pan_speed, tilt_speed, zoom_speed);
     terminal::disable_raw_mode().context("failed to disable raw mode")?;
 
     // Print on a fresh line after raw mode is off
@@ -292,24 +307,41 @@ const IDLE_TIMEOUT: Duration = Duration::from_millis(150);
 fn interactive_loop(
     cam: &PtzCamera,
     keymap: &HashMap<KeyCode, Action>,
-    pan_speed: u8,
+    mut pan_speed: u8,
     tilt_speed: u8,
+    mut zoom_speed: u8,
 ) -> Result<()> {
     let mut stdout = io::stdout();
     write!(stdout, "\r\n  Interactive PTZ control\r\n")?;
     write!(stdout, "  ─────────────────────\r\n")?;
     write!(stdout, "  Arrow keys : move camera\r\n")?;
-    write!(stdout, "  q / Esc    : quit\r\n\r\n")?;
+    write!(stdout, "  + / =      : zoom in\r\n")?;
+    write!(stdout, "  -          : zoom out\r\n")?;
+    write!(stdout, "  e / q      : pan speed up / down\r\n")?;
+    write!(stdout, "  r / w      : zoom speed up / down\r\n")?;
+    write!(stdout, "  Esc        : quit\r\n\r\n")?;
     stdout.flush()?;
 
     let mut moving = false;
+    let mut zooming = false;
+
+    let print_status = |stdout: &mut io::Stdout, ps: u8, zs: u8| -> Result<()> {
+        write!(stdout, "\r  pan speed: {ps:<2}  zoom speed: {zs:<2}")?;
+        stdout.flush()?;
+        Ok(())
+    };
+    print_status(&mut stdout, pan_speed, zoom_speed)?;
 
     loop {
         if !event::poll(IDLE_TIMEOUT).context("failed to poll terminal events")? {
-            // No key arrived — stop the camera if it was moving.
+            // No key arrived — stop anything that was active.
             if moving {
                 cam.ptz_stop().context("stop failed")?;
                 moving = false;
+            }
+            if zooming {
+                cam.zoom_stop().context("zoom stop failed")?;
+                zooming = false;
             }
             continue;
         }
@@ -329,6 +361,9 @@ fn interactive_loop(
             if moving {
                 let _ = cam.ptz_stop();
             }
+            if zooming {
+                let _ = cam.zoom_stop();
+            }
             break;
         }
 
@@ -341,12 +376,35 @@ fn interactive_loop(
                 if moving {
                     let _ = cam.ptz_stop();
                 }
+                if zooming {
+                    let _ = cam.zoom_stop();
+                }
                 break;
             }
             Action::Move(dir) => {
                 cam.pan_tilt(*dir, pan_speed, tilt_speed)
                     .context("move failed")?;
                 moving = true;
+            }
+            Action::PanSpeedUp => {
+                pan_speed = (pan_speed + 1).min(24);
+                print_status(&mut stdout, pan_speed, zoom_speed)?;
+            }
+            Action::PanSpeedDown => {
+                pan_speed = pan_speed.saturating_sub(1).max(1);
+                print_status(&mut stdout, pan_speed, zoom_speed)?;
+            }
+            Action::ZoomSpeedUp => {
+                zoom_speed = (zoom_speed + 1).min(7);
+                print_status(&mut stdout, pan_speed, zoom_speed)?;
+            }
+            Action::ZoomSpeedDown => {
+                zoom_speed = zoom_speed.saturating_sub(1).max(1);
+                print_status(&mut stdout, pan_speed, zoom_speed)?;
+            }
+            Action::Zoom(z) => {
+                cam.zoom(*z, zoom_speed).context("zoom failed")?;
+                zooming = true;
             }
         }
     }
@@ -409,8 +467,9 @@ fn run(cli: &Cli) -> Result<()> {
         Commands::Interactive {
             pan_speed,
             tilt_speed,
+            zoom_speed,
         } => {
-            run_interactive(&cam, *pan_speed, *tilt_speed)
+            run_interactive(&cam, *pan_speed, *tilt_speed, *zoom_speed)
                 .context("interactive mode failed")?;
         }
         Commands::Stop => {
