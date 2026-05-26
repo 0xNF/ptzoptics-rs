@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use ptzoptics::{
-    Direction, ExposureMode, FocusAction, ImageSetting, InfoQuery, Orientation, OsdAction,
-    PositionMode, PtzCamera, SnapshotResolution, WhiteBalanceMode, ZoomAction,
+    CameraModel, Direction, ExposureMode, FocusAction, ImageSetting, InfoQuery, Orientation,
+    OsdAction, PositionMode, PtzCamera, SnapshotResolution, WhiteBalanceMode, ZoomAction,
 };
 
 #[derive(Parser)]
@@ -18,6 +18,10 @@ struct Cli {
     /// Camera hostname or IP address
     #[arg(long, env = "PTZOPTICS_HOST")]
     host: String,
+
+    /// Camera model family
+    #[arg(long, env = "PTZOPTICS_MODEL", default_value = "g2-ndi")]
+    model: CameraModel,
 
     /// Username for digest authentication
     #[arg(long, env = "PTZOPTICS_USER", default_value = "admin")]
@@ -506,6 +510,7 @@ fn main() {
 
 fn run(cli: &Cli) -> Result<()> {
     let cam = PtzCamera::with_options(
+        cli.model,
         &cli.host,
         &cli.user,
         &cli.password,

@@ -30,6 +30,12 @@ pub enum Error {
 
     #[error("VISCA protocol error: unexpected response")]
     ViscaProtocol,
+
+    #[error("{capability} is not supported on {model}")]
+    Unsupported {
+        model: &'static str,
+        capability: &'static str,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -243,10 +249,102 @@ pub enum InfoQuery {
 }
 
 // ---------------------------------------------------------------------------
+// Camera models & capabilities
+// ---------------------------------------------------------------------------
+
+/// Supported PTZOptics camera model families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum CameraModel {
+    /// PTZOptics G2 NDI series (e.g. PT30X-SE-WH-G3)
+    #[cfg_attr(feature = "clap", value(name = "g2-ndi"))]
+    G2Ndi,
+}
+
+impl CameraModel {
+    /// Human-readable name for this model family.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::G2Ndi => "PTZOptics G2 NDI",
+        }
+    }
+
+    /// Check whether this model supports a given capability.
+    pub fn supports(&self, cap: Capability) -> bool {
+        match self {
+            Self::G2Ndi => match cap {
+                Capability::PanTilt
+                | Capability::Zoom
+                | Capability::Focus
+                | Capability::Presets
+                | Capability::ImageSettings
+                | Capability::Exposure
+                | Capability::WhiteBalance
+                | Capability::Snapshot
+                | Capability::Osd
+                | Capability::Info
+                | Capability::PositionQuery
+                | Capability::Visca => true,
+            },
+        }
+    }
+}
+
+/// Camera capabilities that vary across model families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    /// Pan/tilt movement, stop, home, reset, and direct positioning
+    PanTilt,
+    /// Zoom in/out, stop, and direct zoom
+    Zoom,
+    /// Focus in/out, stop, and lock/unlock
+    Focus,
+    /// Preset save and recall
+    Presets,
+    /// Image adjustments (brightness, contrast, etc.) and orientation
+    ImageSettings,
+    /// Exposure mode control
+    Exposure,
+    /// White balance mode control
+    WhiteBalance,
+    /// JPEG snapshot capture
+    Snapshot,
+    /// On-screen display navigation
+    Osd,
+    /// Device/network/video/audio/serial queries
+    Info,
+    /// HTTP-based position queries
+    PositionQuery,
+    /// VISCA over TCP position queries
+    Visca,
+}
+
+impl Capability {
+    /// Human-readable name for error messages.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::PanTilt => "pan/tilt",
+            Self::Zoom => "zoom",
+            Self::Focus => "focus",
+            Self::Presets => "presets",
+            Self::ImageSettings => "image settings",
+            Self::Exposure => "exposure",
+            Self::WhiteBalance => "white balance",
+            Self::Snapshot => "snapshot",
+            Self::Osd => "OSD",
+            Self::Info => "info queries",
+            Self::PositionQuery => "position queries",
+            Self::Visca => "VISCA",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Camera client
 // ---------------------------------------------------------------------------
 
 pub struct PtzCamera {
+    model: CameraModel,
     client: Client,
     host: String,
     base_url: String,
@@ -256,12 +354,13 @@ pub struct PtzCamera {
 
 impl PtzCamera {
     /// Create a new camera client using HTTPS and accepting invalid (self-signed) certs.
-    pub fn new(host: &str, username: &str, password: &str) -> Result<Self, Error> {
-        Self::with_options(host, username, password, true, true)
+    pub fn new(model: CameraModel, host: &str, username: &str, password: &str) -> Result<Self, Error> {
+        Self::with_options(model, host, username, password, true, true)
     }
 
     /// Create a camera client with explicit transport options.
     pub fn with_options(
+        model: CameraModel,
         host: &str,
         username: &str,
         password: &str,
@@ -279,12 +378,33 @@ impl PtzCamera {
             "camera client created: {base_url} (user={username}, accept_invalid_certs={accept_invalid_certs})"
         );
         Ok(Self {
+            model,
             client,
             host: host.to_string(),
             base_url,
             username: username.to_string(),
             password: password.to_string(),
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // Capability check
+    // -----------------------------------------------------------------------
+
+    fn require(&self, cap: Capability) -> Result<(), Error> {
+        if self.model.supports(cap) {
+            Ok(())
+        } else {
+            Err(Error::Unsupported {
+                model: self.model.display_name(),
+                capability: cap.display_name(),
+            })
+        }
+    }
+
+    /// Returns the camera model.
+    pub fn model(&self) -> CameraModel {
+        self.model
     }
 
     // -----------------------------------------------------------------------
@@ -365,6 +485,7 @@ impl PtzCamera {
         pan_speed: u8,
         tilt_speed: u8,
     ) -> Result<String, Error> {
+        self.require(Capability::PanTilt)?;
         let ps = clamp_warn("pan_speed", pan_speed, 1, 24);
         let ts = clamp_warn("tilt_speed", tilt_speed, 1, 20);
         debug!(
@@ -381,6 +502,7 @@ impl PtzCamera {
 
     /// Stop all pan/tilt movement.
     pub fn ptz_stop(&self) -> Result<String, Error> {
+        self.require(Capability::PanTilt)?;
         debug!("ptz_stop");
         self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&ptzstop")
     }
@@ -391,6 +513,7 @@ impl PtzCamera {
 
     /// Zoom in or out. `speed`: 1–7.
     pub fn zoom(&self, action: ZoomAction, speed: u8) -> Result<String, Error> {
+        self.require(Capability::Zoom)?;
         let s = clamp_warn("zoom_speed", speed, 1, 7);
         debug!("zoom: action={:?} speed={s}", action);
         self.send_text(&format!(
@@ -402,6 +525,7 @@ impl PtzCamera {
 
     /// Stop zooming.
     pub fn zoom_stop(&self) -> Result<String, Error> {
+        self.require(Capability::Zoom)?;
         debug!("zoom_stop");
         self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&zoomstop")
     }
@@ -409,6 +533,7 @@ impl PtzCamera {
     /// Move directly to a zoom position.
     /// `speed`: 0–7, `position`: 0x0000 (wide) – 0x4000 (tele).
     pub fn zoom_to(&self, speed: u8, position: u16) -> Result<String, Error> {
+        self.require(Capability::Zoom)?;
         let s = clamp_warn("zoom_speed", speed, 0, 7);
         let p = position.min(0x4000);
         if p != position {
@@ -427,6 +552,7 @@ impl PtzCamera {
 
     /// Focus in or out. `speed`: 1–7.
     pub fn focus(&self, action: FocusAction, speed: u8) -> Result<String, Error> {
+        self.require(Capability::Focus)?;
         let s = clamp_warn("focus_speed", speed, 1, 7);
         debug!("focus: action={:?} speed={s}", action);
         self.send_text(&format!(
@@ -438,12 +564,14 @@ impl PtzCamera {
 
     /// Stop focusing.
     pub fn focus_stop(&self) -> Result<String, Error> {
+        self.require(Capability::Focus)?;
         debug!("focus_stop");
         self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&focusstop")
     }
 
     /// Lock or unlock the focus.
     pub fn focus_lock(&self, lock: bool) -> Result<String, Error> {
+        self.require(Capability::Focus)?;
         let action = if lock { "lock" } else { "unlock" };
         debug!("focus_lock: {action}");
         self.send_text(&format!("/cgi-bin/param.cgi?ptzcmd&{action}_mfocus"))
@@ -455,12 +583,14 @@ impl PtzCamera {
 
     /// Move camera to the HOME position.
     pub fn home(&self) -> Result<String, Error> {
+        self.require(Capability::PanTilt)?;
         debug!("home");
         self.send_text("/cgi-bin/ptzctrl.cgi?ptzcmd&home")
     }
 
     /// Perform a pan/tilt mechanical reset.
     pub fn pt_reset(&self) -> Result<String, Error> {
+        self.require(Capability::PanTilt)?;
         debug!("pt_reset");
         self.send_text("/cgi-bin/param.cgi?pan_tiltdrive_reset")
     }
@@ -472,12 +602,14 @@ impl PtzCamera {
     /// Save the current position as a preset.
     /// Valid numbers: 0–89, 100–254.
     pub fn preset_set(&self, number: u16) -> Result<String, Error> {
+        self.require(Capability::Presets)?;
         debug!("preset_set: {number}");
         self.send_text(&format!("/cgi-bin/ptzctrl.cgi?ptzcmd&posset&{}", number,))
     }
 
     /// Recall (go to) a saved preset.
     pub fn preset_call(&self, number: u16) -> Result<String, Error> {
+        self.require(Capability::Presets)?;
         debug!("preset_call: {number}");
         self.send_text(&format!("/cgi-bin/ptzctrl.cgi?ptzcmd&poscall&{}", number,))
     }
@@ -499,6 +631,7 @@ impl PtzCamera {
         pan: i16,
         tilt: i16,
     ) -> Result<String, Error> {
+        self.require(Capability::PanTilt)?;
         let ps = clamp_warn("pan_speed", pan_speed, 1, 24);
         let ts = clamp_warn("tilt_speed", tilt_speed, 1, 20);
         debug!(
@@ -522,6 +655,7 @@ impl PtzCamera {
     /// Adjust an image setting (brightness, saturation, contrast, sharpness, hue).
     /// `level`: 0–14.
     pub fn set_image(&self, setting: ImageSetting, level: u8) -> Result<String, Error> {
+        self.require(Capability::ImageSettings)?;
         let l = level.min(14);
         if l != level {
             warn!("image level clamped: {level} -> {l}");
@@ -536,6 +670,7 @@ impl PtzCamera {
 
     /// Enable or disable flip / mirror.
     pub fn set_orientation(&self, mode: Orientation, enabled: bool) -> Result<String, Error> {
+        self.require(Capability::ImageSettings)?;
         debug!("set_orientation: mode={:?} enabled={enabled}", mode);
         let v = u8::from(enabled);
         self.send_text(&format!(
@@ -547,12 +682,14 @@ impl PtzCamera {
 
     /// Reset all image settings to factory defaults.
     pub fn reset_image_defaults(&self) -> Result<String, Error> {
+        self.require(Capability::ImageSettings)?;
         debug!("reset_image_defaults");
         self.send_text("/cgi-bin/param.cgi?get_image_default_conf")
     }
 
     /// Set the exposure mode.
     pub fn set_exposure(&self, mode: ExposureMode) -> Result<String, Error> {
+        self.require(Capability::Exposure)?;
         debug!("set_exposure: mode={:?}", mode);
         self.send_text(&format!(
             "/cgi-bin/param.cgi?post_image_value&aemode&{}",
@@ -562,6 +699,7 @@ impl PtzCamera {
 
     /// Set the white balance mode.
     pub fn set_white_balance(&self, mode: WhiteBalanceMode) -> Result<String, Error> {
+        self.require(Capability::WhiteBalance)?;
         debug!("set_white_balance: mode={:?}", mode);
         self.send_text(&format!(
             "/cgi-bin/param.cgi?post_image_value&wbmode&{}",
@@ -575,12 +713,14 @@ impl PtzCamera {
 
     /// Take a JPEG snapshot and return the raw image bytes.
     pub fn snapshot(&self) -> Result<Vec<u8>, Error> {
+        self.require(Capability::Snapshot)?;
         debug!("snapshot");
         self.send_bytes("/snapshot.jpg")
     }
 
     /// Change the JPEG snapshot resolution.
     pub fn set_snapshot_resolution(&self, resolution: SnapshotResolution) -> Result<String, Error> {
+        self.require(Capability::Snapshot)?;
         debug!("set_snapshot_resolution: {:?}", resolution);
         self.send_text(&format!(
             "/cgi-bin/snapshot.cgi?post_snapshot_conf&resolution={}",
@@ -594,6 +734,7 @@ impl PtzCamera {
 
     /// Perform an OSD action (open/close menu, navigate, confirm, back).
     pub fn osd(&self, action: OsdAction) -> Result<String, Error> {
+        self.require(Capability::Osd)?;
         debug!("osd: action={:?}", action);
         match action {
             OsdAction::Open => self.send_text("/cgi-bin/param.cgi?navigate_mode&OSD"),
@@ -619,6 +760,7 @@ impl PtzCamera {
 
     /// Query camera information.
     pub fn info(&self, query: InfoQuery) -> Result<String, Error> {
+        self.require(Capability::Info)?;
         debug!("info: query={:?}", query);
         match query {
             InfoQuery::Video => self.send_text("/cgi-bin/param.cgi?get_media_video"),
@@ -635,12 +777,14 @@ impl PtzCamera {
 
     /// Query the current pan/tilt position (raw response).
     pub fn get_pan_tilt_position(&self) -> Result<String, Error> {
+        self.require(Capability::PositionQuery)?;
         debug!("get_pan_tilt_position");
         self.send_text("/cgi-bin/param.cgi?get_pantilt_position")
     }
 
     /// Query the current zoom position (raw response).
     pub fn get_zoom_position(&self) -> Result<String, Error> {
+        self.require(Capability::PositionQuery)?;
         debug!("get_zoom_position");
         self.send_text("/cgi-bin/param.cgi?get_zoom_position")
     }
@@ -665,6 +809,7 @@ impl PtzCamera {
     /// Returns `(pan, tilt, zoom)` where pan/tilt are signed positions and
     /// zoom ranges from 0x0000 (full wide) to 0x4000 (full tele).
     pub fn query_position_visca(&self, port: u16) -> Result<(i16, i16, u16), Error> {
+        self.require(Capability::Visca)?;
         debug!("query_position_visca: {}:{port}", self.host);
 
         let timeout = Duration::from_secs(2);

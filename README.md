@@ -1,6 +1,12 @@
+
+---
+
 # ptzoptics
 
 Rust CLI and library for controlling PTZOptics cameras over their HTTP CGI API.
+
+> **WARNING**: This code was AI-generated with minimal human oversight. Here be dragons, maybe.
+
 
 # To play the Video Stream:
 `ffplay -rtsp_transport tcp "rtsp://192.168.100.88:554/1"`
