@@ -1,5 +1,7 @@
 use log::{debug, info, trace, warn};
 use reqwest::blocking::Client;
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -22,6 +24,12 @@ pub enum Error {
 
     #[error("camera returned HTTP {status}: {body}")]
     Camera { status: u16, body: String },
+
+    #[error("VISCA I/O error: {0}")]
+    ViscaIo(#[from] io::Error),
+
+    #[error("VISCA protocol error: unexpected response")]
+    ViscaProtocol,
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +248,7 @@ pub enum InfoQuery {
 
 pub struct PtzCamera {
     client: Client,
+    host: String,
     base_url: String,
     username: String,
     password: String,
@@ -271,6 +280,7 @@ impl PtzCamera {
         );
         Ok(Self {
             client,
+            host: host.to_string(),
             base_url,
             username: username.to_string(),
             password: password.to_string(),
@@ -644,6 +654,75 @@ impl PtzCamera {
     pub fn get(&self, path: &str) -> Result<String, Error> {
         self.send_text(path)
     }
+
+    // -----------------------------------------------------------------------
+    // VISCA over TCP
+    // -----------------------------------------------------------------------
+
+    /// Query pan, tilt, and zoom positions via VISCA over TCP.
+    ///
+    /// PTZOptics cameras typically listen for VISCA on TCP port 5678.
+    /// Returns `(pan, tilt, zoom)` where pan/tilt are signed positions and
+    /// zoom ranges from 0x0000 (full wide) to 0x4000 (full tele).
+    pub fn query_position_visca(&self, port: u16) -> Result<(i16, i16, u16), Error> {
+        debug!("query_position_visca: {}:{port}", self.host);
+
+        let timeout = Duration::from_secs(2);
+        let addr = (self.host.as_str(), port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "could not resolve host")
+            })?;
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+
+        // Pan/Tilt Position Inquiry: 81 09 06 12 FF
+        // Response: 90 50 0w 0w 0w 0w 0z 0z 0z 0z FF
+        stream.write_all(&[0x81, 0x09, 0x06, 0x12, 0xFF])?;
+        let pt = visca_read_response(&mut stream)?;
+        if pt.len() < 10 || pt[1] != 0x50 {
+            return Err(Error::ViscaProtocol);
+        }
+        let pan = visca_decode_nibbles(&pt[2..6]) as i16;
+        let tilt = visca_decode_nibbles(&pt[6..10]) as i16;
+
+        // Zoom Position Inquiry: 81 09 04 47 FF
+        // Response: 90 50 0p 0q 0r 0s FF
+        stream.write_all(&[0x81, 0x09, 0x04, 0x47, 0xFF])?;
+        let z = visca_read_response(&mut stream)?;
+        if z.len() < 6 || z[1] != 0x50 {
+            return Err(Error::ViscaProtocol);
+        }
+        let zoom = visca_decode_nibbles(&z[2..6]);
+
+        debug!("VISCA position: pan={pan} tilt={tilt} zoom={zoom}");
+        Ok((pan, tilt, zoom))
+    }
+}
+
+/// Read a VISCA response (bytes up to and including the 0xFF terminator).
+fn visca_read_response(stream: &mut TcpStream) -> Result<Vec<u8>, Error> {
+    let mut buf = Vec::with_capacity(16);
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte)?;
+        buf.push(byte[0]);
+        if byte[0] == 0xFF {
+            break;
+        }
+    }
+    trace!("VISCA response: {:02X?}", buf);
+    Ok(buf)
+}
+
+/// Decode a 4-byte VISCA nibble-encoded value: `[0p, 0q, 0r, 0s]` → `0xpqrs`.
+fn visca_decode_nibbles(bytes: &[u8]) -> u16 {
+    (u16::from(bytes[0] & 0x0F) << 12)
+        | (u16::from(bytes[1] & 0x0F) << 8)
+        | (u16::from(bytes[2] & 0x0F) << 4)
+        | u16::from(bytes[3] & 0x0F)
 }
 
 fn clamp_warn(name: &str, value: u8, min: u8, max: u8) -> u8 {

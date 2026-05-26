@@ -39,6 +39,10 @@ struct Cli {
     #[arg(long = "log", env = "PTZOPTICS_LOG", default_value = "ERROR")]
     logging: String,
 
+    /// VISCA TCP port for position queries (0 to disable)
+    #[arg(long, env = "PTZOPTICS_VISCA_PORT", default_value_t = 5678)]
+    visca_port: u16,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -296,70 +300,41 @@ struct CameraPos {
 }
 
 impl CameraPos {
-    /// Query the camera for current pan/tilt/zoom and update stored values.
-    /// Failures are silently ignored (position just stays at its last known value).
-    fn refresh(&mut self, cam: &PtzCamera) {
-        if let Ok(resp) = cam.get_pan_tilt_position() {
-            if let Some(v) = parse_key_hex(&resp, &["pan", "pan_pos", "panpos"]) {
-                self.pan = Some(v as i16);
-            }
-            if let Some(v) = parse_key_hex(&resp, &["tilt", "tilt_pos", "tiltpos"]) {
-                self.tilt = Some(v as i16);
-            }
+    /// Query the camera for current pan/tilt/zoom via VISCA over TCP.
+    /// Failures are silently ignored (position stays at its last known value).
+    fn refresh(&mut self, cam: &PtzCamera, visca_port: u16) {
+        if visca_port == 0 {
+            return;
         }
-        if let Ok(resp) = cam.get_zoom_position()
-            && let Some(v) = parse_key_hex(&resp, &["zoom", "zoom_pos", "zoompos"])
-        {
-            self.zoom = Some(v);
+        if let Ok((pan, tilt, zoom)) = cam.query_position_visca(visca_port) {
+            self.pan = Some(pan);
+            self.tilt = Some(tilt);
+            self.zoom = Some(zoom);
         }
     }
 }
 
-/// Search a `key=VALUE` response for any of the given key names and parse the
-/// value as a hex integer.  Falls back to decimal if hex parsing fails.
-fn parse_key_hex(resp: &str, keys: &[&str]) -> Option<u16> {
-    for line in resp.lines() {
-        let line = line.trim();
-        for &key in keys {
-            if let Some(val) = line
-                .strip_prefix(key)
-                .and_then(|s| s.strip_prefix('='))
-            {
-                let val = val.trim();
-                if let Ok(v) = u16::from_str_radix(val, 16) {
-                    return Some(v);
-                }
-                if let Ok(v) = val.parse::<u16>() {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn fmt_i16_or_dash(v: Option<i16>) -> String {
+fn fmt_opt<T: std::fmt::Display>(v: Option<T>) -> String {
     match v {
         Some(n) => format!("{n}"),
         None => "---".into(),
     }
 }
 
-fn fmt_zoom(v: Option<u16>) -> String {
-    match v {
-        Some(n) => format!("{n}"),
-        None => "---".into(),
-    }
-}
-
-fn run_interactive(cam: &PtzCamera, pan_speed: u8, tilt_speed: u8, zoom_speed: u8) -> Result<()> {
+fn run_interactive(
+    cam: &PtzCamera,
+    pan_speed: u8,
+    tilt_speed: u8,
+    zoom_speed: u8,
+    visca_port: u16,
+) -> Result<()> {
     let keymap = default_keymap();
 
     // Suppress logging — raw mode mangles newlines in log output.
     log::set_max_level(log::LevelFilter::Off);
 
     terminal::enable_raw_mode().context("failed to enable raw mode")?;
-    let result = interactive_loop(cam, &keymap, pan_speed, tilt_speed, zoom_speed);
+    let result = interactive_loop(cam, &keymap, pan_speed, tilt_speed, zoom_speed, visca_port);
     terminal::disable_raw_mode().context("failed to disable raw mode")?;
 
     // Print on a fresh line after raw mode is off
@@ -378,6 +353,7 @@ fn interactive_loop(
     mut pan_speed: u8,
     tilt_speed: u8,
     mut zoom_speed: u8,
+    visca_port: u16,
 ) -> Result<()> {
     let mut stdout = io::stdout();
     write!(stdout, "\r\n  Interactive PTZ control\r\n")?;
@@ -395,7 +371,7 @@ fn interactive_loop(
     let mut pos = CameraPos::default();
 
     // Fetch initial position from camera.
-    pos.refresh(cam);
+    pos.refresh(cam, visca_port);
 
     let print_status =
         |stdout: &mut io::Stdout, ps: u8, zs: u8, pos: &CameraPos| -> Result<()> {
@@ -403,9 +379,9 @@ fn interactive_loop(
                 stdout,
                 "\r  pan spd: {ps:<2}  zoom spd: {zs:<2}  \
                  |  pan: {:<6}  tilt: {:<6}  zoom: {:<6}",
-                fmt_i16_or_dash(pos.pan),
-                fmt_i16_or_dash(pos.tilt),
-                fmt_zoom(pos.zoom),
+                fmt_opt(pos.pan),
+                fmt_opt(pos.tilt),
+                fmt_opt(pos.zoom),
             )?;
             stdout.flush()?;
             Ok(())
@@ -425,7 +401,7 @@ fn interactive_loop(
                 zooming = false;
             }
             if was_active {
-                pos.refresh(cam);
+                pos.refresh(cam, visca_port);
                 print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             }
             continue;
@@ -554,7 +530,7 @@ fn run(cli: &Cli) -> Result<()> {
             tilt_speed,
             zoom_speed,
         } => {
-            run_interactive(&cam, *pan_speed, *tilt_speed, *zoom_speed)
+            run_interactive(&cam, *pan_speed, *tilt_speed, *zoom_speed, cli.visca_port)
                 .context("interactive mode failed")?;
         }
         Commands::Stop => {
