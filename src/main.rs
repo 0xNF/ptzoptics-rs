@@ -1,7 +1,12 @@
+use std::collections::HashMap;
+use std::io::{self, Write};
 use std::process;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal;
 use ptzoptics::{
     Direction, ExposureMode, FocusAction, ImageSetting, InfoQuery, Orientation, OsdAction,
     PositionMode, PtzCamera, SnapshotResolution, WhiteBalanceMode, ZoomAction,
@@ -30,6 +35,10 @@ struct Cli {
     #[arg(long, env = "PTZOPTICS_NO_TLS")]
     no_tls: bool,
 
+    /// Standard logging levels to print, acceptable values are DEBUG, TRACE, INFO, WARN, ERROR
+    #[arg(long = "log", env = "PTZOPTICS_LOG", default_value = "ERROR")]
+    logging: String,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -42,6 +51,17 @@ enum Commands {
         /// Direction to move
         direction: Direction,
 
+        /// Pan speed (1-24)
+        #[arg(long, default_value_t = 12)]
+        pan_speed: u8,
+
+        /// Tilt speed (1-20)
+        #[arg(long, default_value_t = 10)]
+        tilt_speed: u8,
+    },
+
+    /// Interactive mode — control pan/tilt with arrow keys
+    Interactive {
         /// Pan speed (1-24)
         #[arg(long, default_value_t = 12)]
         pan_speed: u8,
@@ -228,6 +248,112 @@ enum ImageCmd {
     Defaults,
 }
 
+// ---------------------------------------------------------------------------
+// Interactive mode
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Action {
+    Move(Direction),
+    Quit,
+}
+
+fn default_keymap() -> HashMap<KeyCode, Action> {
+    HashMap::from([
+        (KeyCode::Up, Action::Move(Direction::Up)),
+        (KeyCode::Down, Action::Move(Direction::Down)),
+        (KeyCode::Left, Action::Move(Direction::Left)),
+        (KeyCode::Right, Action::Move(Direction::Right)),
+        (KeyCode::Char('q'), Action::Quit),
+        (KeyCode::Esc, Action::Quit),
+    ])
+}
+
+fn run_interactive(cam: &PtzCamera, pan_speed: u8, tilt_speed: u8) -> Result<()> {
+    let keymap = default_keymap();
+
+    // Suppress logging — raw mode mangles newlines in log output.
+    log::set_max_level(log::LevelFilter::Off);
+
+    terminal::enable_raw_mode().context("failed to enable raw mode")?;
+    let result = interactive_loop(cam, &keymap, pan_speed, tilt_speed);
+    terminal::disable_raw_mode().context("failed to disable raw mode")?;
+
+    // Print on a fresh line after raw mode is off
+    println!();
+    result
+}
+
+/// Poll timeout — when no key arrives within this window after movement
+/// started, we send a stop command. 150ms is short enough to feel responsive
+/// but long enough for the terminal's key-repeat interval.
+const IDLE_TIMEOUT: Duration = Duration::from_millis(150);
+
+fn interactive_loop(
+    cam: &PtzCamera,
+    keymap: &HashMap<KeyCode, Action>,
+    pan_speed: u8,
+    tilt_speed: u8,
+) -> Result<()> {
+    let mut stdout = io::stdout();
+    write!(stdout, "\r\n  Interactive PTZ control\r\n")?;
+    write!(stdout, "  ─────────────────────\r\n")?;
+    write!(stdout, "  Arrow keys : move camera\r\n")?;
+    write!(stdout, "  q / Esc    : quit\r\n\r\n")?;
+    stdout.flush()?;
+
+    let mut moving = false;
+
+    loop {
+        if !event::poll(IDLE_TIMEOUT).context("failed to poll terminal events")? {
+            // No key arrived — stop the camera if it was moving.
+            if moving {
+                cam.ptz_stop().context("stop failed")?;
+                moving = false;
+            }
+            continue;
+        }
+
+        let ev = event::read().context("failed to read terminal event")?;
+
+        let Event::Key(key) = ev else {
+            continue;
+        };
+
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+
+        // Ctrl+C — always quit, regardless of keymap.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if moving {
+                let _ = cam.ptz_stop();
+            }
+            break;
+        }
+
+        let Some(action) = keymap.get(&key.code) else {
+            continue;
+        };
+
+        match action {
+            Action::Quit => {
+                if moving {
+                    let _ = cam.ptz_stop();
+                }
+                break;
+            }
+            Action::Move(dir) => {
+                cam.pan_tilt(*dir, pan_speed, tilt_speed)
+                    .context("move failed")?;
+                moving = true;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn parse_on_off(s: &str) -> std::result::Result<bool, String> {
     match s.to_lowercase().as_str() {
         "on" | "true" | "1" | "yes" => Ok(true),
@@ -241,15 +367,16 @@ fn parse_on_off(s: &str) -> std::result::Result<bool, String> {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    env_logger::Builder::from_env(
-        env_logger::Env::new()
-            .filter("PTZOPTICS_LOG")
-            .write_style("PTZOPTICS_LOG_STYLE"),
-    )
-    .filter_level(log::LevelFilter::Error)
-    .init();
-
     let cli = Cli::parse();
+
+    let level = cli.logging.parse::<log::LevelFilter>().unwrap_or_else(|_| {
+        eprintln!(
+            "warning: invalid log level '{}', defaulting to ERROR",
+            cli.logging
+        );
+        log::LevelFilter::Error
+    });
+    env_logger::Builder::new().filter_level(level).init();
 
     if let Err(e) = run(&cli) {
         eprintln!("error: {e:#}");
@@ -278,6 +405,13 @@ fn run(cli: &Cli) -> Result<()> {
                 .pan_tilt(*direction, *pan_speed, *tilt_speed)
                 .context("move command failed")?;
             println!("{resp}");
+        }
+        Commands::Interactive {
+            pan_speed,
+            tilt_speed,
+        } => {
+            run_interactive(&cam, *pan_speed, *tilt_speed)
+                .context("interactive mode failed")?;
         }
         Commands::Stop => {
             let resp = cam.ptz_stop().context("stop command failed")?;
