@@ -1023,16 +1023,25 @@ dependencies = [
 name = "ptzoptics"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
- "crossterm",
  "digest_auth",
- "env_logger",
  "log",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "ptzoptics-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossterm",
+ "env_logger",
+ "log",
+ "ptzoptics",
 ]
 
 [[package]]

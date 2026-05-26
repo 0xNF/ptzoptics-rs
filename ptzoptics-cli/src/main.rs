@@ -284,6 +284,71 @@ fn default_keymap() -> HashMap<KeyCode, Action> {
     ])
 }
 
+/// Tracked camera position, updated after movement stops.
+#[derive(Default)]
+struct CameraPos {
+    pan: Option<i16>,
+    tilt: Option<i16>,
+    zoom: Option<u16>,
+}
+
+impl CameraPos {
+    /// Query the camera for current pan/tilt/zoom and update stored values.
+    /// Failures are silently ignored (position just stays at its last known value).
+    fn refresh(&mut self, cam: &PtzCamera) {
+        if let Ok(resp) = cam.get_pan_tilt_position() {
+            if let Some(v) = parse_key_hex(&resp, &["pan", "pan_pos", "panpos"]) {
+                self.pan = Some(v as i16);
+            }
+            if let Some(v) = parse_key_hex(&resp, &["tilt", "tilt_pos", "tiltpos"]) {
+                self.tilt = Some(v as i16);
+            }
+        }
+        if let Ok(resp) = cam.get_zoom_position()
+            && let Some(v) = parse_key_hex(&resp, &["zoom", "zoom_pos", "zoompos"])
+        {
+            self.zoom = Some(v);
+        }
+    }
+}
+
+/// Search a `key=VALUE` response for any of the given key names and parse the
+/// value as a hex integer.  Falls back to decimal if hex parsing fails.
+fn parse_key_hex(resp: &str, keys: &[&str]) -> Option<u16> {
+    for line in resp.lines() {
+        let line = line.trim();
+        for &key in keys {
+            if let Some(val) = line
+                .strip_prefix(key)
+                .and_then(|s| s.strip_prefix('='))
+            {
+                let val = val.trim();
+                if let Ok(v) = u16::from_str_radix(val, 16) {
+                    return Some(v);
+                }
+                if let Ok(v) = val.parse::<u16>() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fmt_i16_or_dash(v: Option<i16>) -> String {
+    match v {
+        Some(n) => format!("{n}"),
+        None => "---".into(),
+    }
+}
+
+fn fmt_zoom(v: Option<u16>) -> String {
+    match v {
+        Some(n) => format!("{n}"),
+        None => "---".into(),
+    }
+}
+
 fn run_interactive(cam: &PtzCamera, pan_speed: u8, tilt_speed: u8, zoom_speed: u8) -> Result<()> {
     let keymap = default_keymap();
 
@@ -324,17 +389,30 @@ fn interactive_loop(
 
     let mut moving = false;
     let mut zooming = false;
+    let mut pos = CameraPos::default();
 
-    let print_status = |stdout: &mut io::Stdout, ps: u8, zs: u8| -> Result<()> {
-        write!(stdout, "\r  pan speed: {ps:<2}  zoom speed: {zs:<2}")?;
-        stdout.flush()?;
-        Ok(())
-    };
-    print_status(&mut stdout, pan_speed, zoom_speed)?;
+    // Fetch initial position from camera.
+    pos.refresh(cam);
+
+    let print_status =
+        |stdout: &mut io::Stdout, ps: u8, zs: u8, pos: &CameraPos| -> Result<()> {
+            write!(
+                stdout,
+                "\r  pan spd: {ps:<2}  zoom spd: {zs:<2}  \
+                 |  pan: {:<6}  tilt: {:<6}  zoom: {:<6}",
+                fmt_i16_or_dash(pos.pan),
+                fmt_i16_or_dash(pos.tilt),
+                fmt_zoom(pos.zoom),
+            )?;
+            stdout.flush()?;
+            Ok(())
+        };
+    print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
 
     loop {
         if !event::poll(IDLE_TIMEOUT).context("failed to poll terminal events")? {
             // No key arrived — stop anything that was active.
+            let was_active = moving || zooming;
             if moving {
                 cam.ptz_stop().context("stop failed")?;
                 moving = false;
@@ -342,6 +420,10 @@ fn interactive_loop(
             if zooming {
                 cam.zoom_stop().context("zoom stop failed")?;
                 zooming = false;
+            }
+            if was_active {
+                pos.refresh(cam);
+                print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             }
             continue;
         }
@@ -388,19 +470,19 @@ fn interactive_loop(
             }
             Action::PanSpeedUp => {
                 pan_speed = (pan_speed + 1).min(24);
-                print_status(&mut stdout, pan_speed, zoom_speed)?;
+                print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             }
             Action::PanSpeedDown => {
                 pan_speed = pan_speed.saturating_sub(1).max(1);
-                print_status(&mut stdout, pan_speed, zoom_speed)?;
+                print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             }
             Action::ZoomSpeedUp => {
                 zoom_speed = (zoom_speed + 1).min(7);
-                print_status(&mut stdout, pan_speed, zoom_speed)?;
+                print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             }
             Action::ZoomSpeedDown => {
                 zoom_speed = zoom_speed.saturating_sub(1).max(1);
-                print_status(&mut stdout, pan_speed, zoom_speed)?;
+                print_status(&mut stdout, pan_speed, zoom_speed, &pos)?;
             }
             Action::Zoom(z) => {
                 cam.zoom(*z, zoom_speed).context("zoom failed")?;

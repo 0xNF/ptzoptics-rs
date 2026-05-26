@@ -28,7 +28,8 @@ pub enum Error {
 // Enums
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum Direction {
     Up,
     Down,
@@ -55,7 +56,8 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum ZoomAction {
     In,
     Out,
@@ -70,7 +72,8 @@ impl ZoomAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum FocusAction {
     In,
     Out,
@@ -85,7 +88,8 @@ impl FocusAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum PositionMode {
     Abs,
     Rel,
@@ -100,7 +104,8 @@ impl PositionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum ImageSetting {
     Brightness,
     Saturation,
@@ -121,7 +126,8 @@ impl ImageSetting {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum Orientation {
     Flip,
     Mirror,
@@ -136,7 +142,8 @@ impl Orientation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum ExposureMode {
     Auto,
     Manual,
@@ -157,7 +164,8 @@ impl ExposureMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum WhiteBalanceMode {
     Auto,
     Indoor,
@@ -182,13 +190,14 @@ impl WhiteBalanceMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum SnapshotResolution {
-    #[value(name = "1080p")]
+    #[cfg_attr(feature = "clap", value(name = "1080p"))]
     Full,
-    #[value(name = "600p")]
+    #[cfg_attr(feature = "clap", value(name = "600p"))]
     Medium,
-    #[value(name = "300p")]
+    #[cfg_attr(feature = "clap", value(name = "300p"))]
     Small,
 }
 
@@ -202,7 +211,8 @@ impl SnapshotResolution {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum OsdAction {
     Open,
     Close,
@@ -214,7 +224,8 @@ pub enum OsdAction {
     Back,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum InfoQuery {
     Device,
     Network,
@@ -606,6 +617,22 @@ impl PtzCamera {
             InfoQuery::Device => self.send_text("/cgi-bin/param.cgi?get_device_conf"),
             InfoQuery::Serial => self.send_text("/cgi-bin/param.cgi?get_serial_number"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Position queries
+    // -----------------------------------------------------------------------
+
+    /// Query the current pan/tilt position (raw response).
+    pub fn get_pan_tilt_position(&self) -> Result<String, Error> {
+        debug!("get_pan_tilt_position");
+        self.send_text("/cgi-bin/param.cgi?get_pantilt_position")
+    }
+
+    /// Query the current zoom position (raw response).
+    pub fn get_zoom_position(&self) -> Result<String, Error> {
+        debug!("get_zoom_position");
+        self.send_text("/cgi-bin/param.cgi?get_zoom_position")
     }
 }
 

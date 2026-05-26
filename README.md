@@ -2,11 +2,14 @@
 
 Rust CLI and library for controlling PTZOptics cameras over their HTTP CGI API.
 
+# To play the Video Stream:
+`ffplay -rtsp_transport tcp "rtsp://192.168.100.88:554/1"`
+
 ## Supported cameras
 
-| Model | Generation | API reference |
-|---|---|---|
-| PTZOptics PT30X-SE-WH-G3 | G2 NDI | [docs/g2_ndi_control_api.txt](docs/g2_ndi_control_api.txt) |
+| Model                    | Generation | API reference                                              |
+| ------------------------ | ---------- | ---------------------------------------------------------- |
+| PTZOptics PT30X-SE-WH-G3 | G2 NDI     | [docs/g2_ndi_control_api.txt](docs/g2_ndi_control_api.txt) |
 
 ## Architecture
 
@@ -66,10 +69,10 @@ ptzoptics move left-down --pan-speed 20 --tilt-speed 15
 ptzoptics stop
 ```
 
-| Flag | Range | Default |
-|---|---|---|
-| `--pan-speed` | 1 -- 24 | 12 |
-| `--tilt-speed` | 1 -- 20 | 10 |
+| Flag           | Range   | Default |
+| -------------- | ------- | ------- |
+| `--pan-speed`  | 1 -- 24 | 12      |
+| `--tilt-speed` | 1 -- 20 | 10      |
 
 Directions: `up`, `down`, `left`, `right`, `left-up`, `right-up`, `left-down`, `right-down`.
 

@@ -1,25 +1,25 @@
 default:
     @just --list
 
-# Build in debug mode
+# Build all workspace members in debug mode
 build:
-    cargo build
+    cargo build --workspace
 
 # Build in release mode
 release:
-    cargo build --release
+    cargo build --workspace --release
 
 # Run clippy lints
 lint:
-    cargo clippy -- -D warnings
+    cargo clippy --workspace -- -D warnings
 
 # Format code
 fmt:
-    cargo fmt
+    cargo fmt --all
 
 # Check formatting without modifying files
 fmt-check:
-    cargo fmt -- --check
+    cargo fmt --all -- --check
 
 # Run clippy + format check
 check: lint fmt-check
@@ -28,6 +28,6 @@ check: lint fmt-check
 clean:
     cargo clean
 
-# Run the binary (pass args after --)
+# Run the CLI binary (pass args after --)
 run *ARGS:
-    cargo run -- {{ARGS}}
+    cargo run -p ptzoptics-cli -- {{ARGS}}
